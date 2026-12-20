@@ -313,7 +313,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="p-3 bg-[#0a0a0c] border border-[#26262c] space-y-2.5">
               <div className="font-display text-[11px] text-[#f4f4f2]">
-                TECLAS ALTERNATIVAS (ADICIONALES A FLECHAS)
+                TECLAS DE MOVIMIENTO (ADICIONALES A FLECHAS)
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {(
@@ -337,6 +337,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {listeningKey === dir
                         ? '...'
                         : formatKeyCode(settings.gameplay.keyBindings[dir])}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-3 bg-[#0a0a0c] border border-[#26262c] space-y-2.5">
+              <div className="font-display text-[11px] text-[#fde047]">
+                TECLAS DE HABILIDADES Y CONSUMIBLE
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    ['skill1', 'Habilidad 1'],
+                    ['skill2', 'Habilidad 2'],
+                    ['skill3', 'Habilidad 3'],
+                    ['skill4', 'Habilidad 4'],
+                    ['consumable', 'Consumible'],
+                  ] as Array<[keyof KeyBindings, string]>
+                ).map(([slotKey, label]) => (
+                  <button
+                    key={slotKey}
+                    type="button"
+                    onClick={() => setListeningKey(slotKey)}
+                    className={`rpg-btn justify-between text-[11px] px-3 py-2 ${
+                      listeningKey === slotKey ? 'rpg-btn--selected' : ''
+                    }`}
+                  >
+                    <span className="text-[#9a9aa2]">{label}:</span>
+                    <span>
+                      {listeningKey === slotKey
+                        ? '...'
+                        : formatKeyCode(settings.gameplay.keyBindings[slotKey] ?? '')}
                     </span>
                   </button>
                 ))}

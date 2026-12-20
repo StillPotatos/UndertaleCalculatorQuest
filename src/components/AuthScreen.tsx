@@ -6,6 +6,7 @@ import {
   validateUsername,
   validateEmail,
 } from '../services/authService';
+import { isSupabaseConfigured } from '../services/supabaseClient';
 import { soundEngine } from '../audio/soundEngine';
 import { PixelHeartIcon } from './PixelIcons';
 
@@ -13,10 +14,15 @@ type AuthMode = 'login' | 'register' | 'recovery';
 
 interface AuthScreenProps {
   onAuthenticated: () => void;
+  onEnterOfflineMode?: () => void;
   onReplayIntro: () => void;
 }
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, onReplayIntro }) => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({
+  onAuthenticated,
+  onEnterOfflineMode,
+  onReplayIntro,
+}) => {
   const [mode, setMode] = useState<AuthMode>('login');
   const [animatingSwitch, setAnimatingSwitch] = useState(false);
 
@@ -331,6 +337,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, onRepla
                 ? 'FORJAR IDENTIDAD'
                 : 'ENVIAR ENLACE'}
             </button>
+
+            {onEnterOfflineMode && !isSupabaseConfigured && (
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.unlock();
+                  soundEngine.playEqualsResult();
+                  onEnterOfflineMode();
+                }}
+                data-testid="offline-mode-btn"
+                className="rpg-btn w-full py-2.5 text-xs border-[#fde047] text-[#fde047]"
+              >
+                JUGAR EN MODO LOCAL (GUARDADO EN NAVEGADOR)
+              </button>
+            )}
 
             <div className="pt-3 border-t border-[#222228] flex items-center justify-between text-[11px]">
               {mode === 'login' ? (

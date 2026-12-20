@@ -298,6 +298,124 @@ export function registerCombatTextures(scene: Phaser.Scene): void {
       1
     );
   });
+
+  // 8. RPG Skill Projectile & Effect Sprites
+  makePixelCanvas(scene, 'skill-bolt', 14, 14, (ctx) => {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(5, 1, 4, 12);
+    ctx.fillRect(3, 4, 8, 5);
+    ctx.fillStyle = '#d4d4dc';
+    ctx.fillRect(6, 3, 2, 7);
+  });
+
+  makePixelCanvas(scene, 'skill-slash', 24, 14, (ctx) => {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(2, 6, 20, 3);
+    ctx.fillRect(5, 3, 14, 3);
+    ctx.fillRect(8, 1, 8, 2);
+  });
+
+  makePixelCanvas(scene, 'enemy-core-sigil', 32, 32, (ctx) => {
+    ctx.strokeStyle = '#f4f4f2';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(4, 4, 24, 24);
+    ctx.strokeStyle = '#9a9aa2';
+    ctx.strokeRect(9, 9, 14, 14);
+    ctx.fillStyle = '#f4f4f2';
+    ctx.fillRect(14, 14, 4, 4);
+  });
+}
+
+/**
+ * Generates or refreshes the player's dynamic pixel-art armor overlay texture
+ * matching equipped gear and visibility toggles (48x48 centered around heart).
+ */
+export function buildSoulArmorTexture(
+  scene: Phaser.Scene,
+  key: string,
+  opts: {
+    helmet?: { primary: string; trim: string; pattern: string } | null;
+    chest?: { primary: string; secondary: string; pattern: string } | null;
+    gloves?: { primary: string } | null;
+    boots?: { primary: string } | null;
+    accessoryColor?: string | null;
+  }
+): string {
+  if (scene.textures.exists(key)) {
+    scene.textures.remove(key);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = 48;
+  canvas.height = 48;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.imageSmoothingEnabled = false;
+
+    // Accessory subtle aura corners
+    if (opts.accessoryColor) {
+      ctx.fillStyle = opts.accessoryColor;
+      ctx.fillRect(6, 10, 2, 2);
+      ctx.fillRect(40, 10, 2, 2);
+      ctx.fillRect(6, 36, 2, 2);
+      ctx.fillRect(40, 36, 2, 2);
+    }
+
+    // Chest armor: pauldrons / wings behind heart
+    if (opts.chest) {
+      ctx.fillStyle = opts.chest.secondary;
+      ctx.fillRect(9, 18, 6, 13);
+      ctx.fillRect(33, 18, 6, 13);
+      ctx.fillStyle = opts.chest.primary;
+      ctx.fillRect(10, 19, 4, 10);
+      ctx.fillRect(34, 19, 4, 10);
+      if (opts.chest.pattern === 'wings') {
+        ctx.fillStyle = opts.chest.primary;
+        ctx.fillRect(4, 14, 5, 4);
+        ctx.fillRect(2, 18, 6, 4);
+        ctx.fillRect(39, 14, 5, 4);
+        ctx.fillRect(40, 18, 6, 4);
+      }
+    }
+
+    // Helmet: visor / crest / horns / crown / halo above heart
+    if (opts.helmet) {
+      ctx.fillStyle = opts.helmet.primary;
+      if (opts.helmet.pattern === 'halo') {
+        ctx.fillRect(16, 4, 16, 2);
+        ctx.fillStyle = opts.helmet.trim;
+        ctx.fillRect(18, 2, 12, 2);
+      } else if (opts.helmet.pattern === 'crown') {
+        ctx.fillRect(16, 7, 16, 4);
+        ctx.fillRect(16, 4, 3, 3);
+        ctx.fillRect(22, 3, 4, 4);
+        ctx.fillRect(29, 4, 3, 3);
+      } else if (opts.helmet.pattern === 'horns') {
+        ctx.fillRect(17, 8, 14, 3);
+        ctx.fillRect(13, 4, 3, 5);
+        ctx.fillRect(32, 4, 3, 5);
+      } else {
+        ctx.fillRect(16, 7, 16, 4);
+        ctx.fillStyle = opts.helmet.trim;
+        ctx.fillRect(18, 9, 12, 2);
+      }
+    }
+
+    // Gloves: outer side gauntlets
+    if (opts.gloves) {
+      ctx.fillStyle = opts.gloves.primary;
+      ctx.fillRect(6, 22, 4, 7);
+      ctx.fillRect(38, 22, 4, 7);
+    }
+
+    // Boots: lower greaves/thrusters beneath heart
+    if (opts.boots) {
+      ctx.fillStyle = opts.boots.primary;
+      ctx.fillRect(15, 37, 6, 5);
+      ctx.fillRect(27, 37, 6, 5);
+    }
+  }
+  scene.textures.addCanvas(key, canvas);
+  return key;
 }
 
 /**

@@ -303,6 +303,95 @@ class SoundEngine {
   public playReform(): void {
     this.playSfxTone(140, 420, 'triangle', 0.28, 0.25);
   }
+
+  public playSkillSound(
+    key:
+      | 'skill_slash'
+      | 'skill_charged'
+      | 'skill_aoe'
+      | 'skill_projectile'
+      | 'skill_magic'
+      | 'skill_shield'
+      | 'skill_heal'
+      | 'skill_dot'
+      | 'skill_ultimate'
+  ): void {
+    switch (key) {
+      case 'skill_slash':
+        this.playSfxNoise(0.09, 0.24, 'bandpass', 1800);
+        this.playSfxTone(620, 220, 'sawtooth', 0.11, 0.22);
+        break;
+      case 'skill_charged':
+        this.playSfxTone(220, 880, 'sawtooth', 0.22, 0.26);
+        this.playSfxNoise(0.18, 0.3, 'highpass', 1200);
+        break;
+      case 'skill_aoe':
+        this.playSfxNoise(0.24, 0.34, 'lowpass', 950);
+        this.playSfxTone(380, 95, 'square', 0.24, 0.24);
+        break;
+      case 'skill_projectile':
+        this.playSfxTone(740, 410, 'triangle', 0.09, 0.2);
+        this.playSfxTone(880, 520, 'square', 0.08, 0.12, 0.04);
+        break;
+      case 'skill_magic':
+        this.playSfxTone(523.25, 783.99, 'sine', 0.18, 0.24);
+        this.playSfxTone(659.25, 1046.5, 'triangle', 0.16, 0.16, 0.05);
+        break;
+      case 'skill_shield':
+        this.playSfxTone(330, 660, 'triangle', 0.18, 0.25);
+        this.playSfxTone(495, 990, 'sine', 0.22, 0.18, 0.05);
+        break;
+      case 'skill_heal':
+        this.playSfxTone(440, 587.33, 'sine', 0.14, 0.24);
+        this.playSfxTone(587.33, 880, 'triangle', 0.18, 0.2, 0.07);
+        break;
+      case 'skill_dot':
+        this.playSfxNoise(0.14, 0.22, 'bandpass', 1350);
+        this.playSfxTone(360, 210, 'sawtooth', 0.15, 0.2);
+        break;
+      case 'skill_ultimate':
+        this.playSfxNoise(0.35, 0.42, 'bandpass', 1100);
+        this.playSfxTone(180, 740, 'sawtooth', 0.34, 0.3);
+        this.playSfxTone(587.33, 1174.66, 'square', 0.26, 0.2, 0.12);
+        break;
+    }
+  }
+
+  public playCriticalHit(): void {
+    this.playSfxTone(880, 1320, 'square', 0.09, 0.22);
+    this.playSfxNoise(0.08, 0.26, 'highpass', 2200);
+  }
+
+  public playEnemyHit(): void {
+    this.playSfxTone(260, 140, 'triangle', 0.08, 0.18);
+  }
+
+  public playBossPhase(): void {
+    this.playSfxNoise(0.3, 0.36, 'lowpass', 850);
+    this.playSfxTone(196, 392, 'sawtooth', 0.34, 0.28);
+  }
+
+  public playSummonRoll(): void {
+    [293.66, 349.23, 440, 587.33].forEach((freq, i) => {
+      this.playSfxTone(freq, freq * 1.12, 'triangle', 0.14, 0.2, i * 0.07);
+    });
+  }
+
+  public playSummonReveal(isHighRarity: boolean): void {
+    if (isHighRarity) {
+      [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+        this.playSfxTone(freq, freq, 'triangle', 0.24, 0.26, i * 0.08);
+      });
+    } else {
+      this.playSfxTone(440, 659.25, 'triangle', 0.18, 0.22);
+    }
+  }
+
+  public playLevelUp(): void {
+    [392, 493.88, 587.33, 783.99].forEach((f, i) => {
+      this.playSfxTone(f, f, 'triangle', 0.2, 0.25, i * 0.09);
+    });
+  }
 }
 
 export const soundEngine = new SoundEngine();

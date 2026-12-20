@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import {
+  buildSoulArmorTexture,
   ensureParticipantAvatarTexture,
   registerCombatTextures,
   resolveHeartTextureKey,
@@ -7,14 +8,26 @@ import {
 import { computeIndividualRewardPreview } from './difficulty';
 import { createSeededRng } from './prng';
 import { soundEngine } from '../audio/soundEngine';
+import { getSkillById, getScaledSkillValues } from '../rpg/skills';
+import { getEquipmentById } from '../rpg/equipment';
+import { CONSUMABLES_BY_ID } from '../rpg/items';
+import { generateEnemyForBattle } from '../rpg/enemies';
 import type {
+  ActiveStatusSnapshot,
   AttackId,
   BattleConfig,
   BattleResult,
   BattleTelemetry,
   GameSessionParticipant,
   KeyBindings,
+  SkillSlotTelemetry,
 } from '../types/game';
+import type {
+  CombatStats,
+  EnemyTemplate,
+  PassiveEffectId,
+  SkillDefinition,
+} from '../types/rpg';
 
 export interface TouchInputVector {
   x: number;
@@ -31,6 +44,7 @@ export interface CombatSceneHooks {
   onBattleComplete: (result: BattleResult) => void;
   onCoopHeartMove?: (x: number, y: number, hp: number, alive: boolean) => void;
   onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number, attacksDodged: number) => void;
+  onCoopBossDamage?: (damage: number) => void;
 }
 
 interface RemoteHeartActor {
@@ -88,6 +102,8 @@ export class CombatScene extends Phaser.Scene {
   private readonly arenaH = 294;
 
   private player!: Phaser.Physics.Arcade.Image;
+  private soulArmorSprite: Phaser.GameObjects.Image | null = null;
+  private shieldGraphics!: Phaser.GameObjects.Graphics;
   private localLabel: Phaser.GameObjects.Text | null = null;
   private localAvatar: Phaser.GameObjects.Image | null = null;
   private localCrown: Phaser.GameObjects.Image | null = null;
@@ -99,12 +115,15 @@ export class CombatScene extends Phaser.Scene {
   private leftHand!: Phaser.GameObjects.Image;
   private rightHand!: Phaser.GameObjects.Image;
   private bossCoreText!: Phaser.GameObjects.Text;
+  private bossCoreSigil!: Phaser.GameObjects.Image;
 
   private rng: () => number = Math.random;
   private isCoop = false;
   private eliminated = false;
-  private hp = 20;
-  private maxHp = 20;
+  private hp = 24;
+  private maxHp = 24;
+  private shieldHp = 0;
+  private shieldUntilMs = 0;
   private elapsedMs = 0;
   private playerSurvivalMs = 0;
   private playerDodgedAtElim = 0;
@@ -119,6 +138,47 @@ export class CombatScene extends Phaser.Scene {
   private lastPosBroadcastAt = 0;
   private lastStateSyncAt = 0;
   private customAddedKeys: Phaser.Input.Keyboard.Key[] = [];
+
+  // RPG State
+  private enemy!: EnemyTemplate;
+  private enemyHp = 60;
+  private enemyMaxHp = 60;
+  private enemyPhase = 1;
+  private playerStats!: CombatStats;
+  private passives = new Set<PassiveEffectId>();
+  private divineGraceUsed = false;
+  private skillSlots: Array<{
+    skillId: string | null;
+    level: number;
+    cooldownRemainingMs: number;
+    cooldownTotalMs: number;
+    chargingUntilMs: number;
+  }> = [0, 1, 2, 3].map(() => ({
+    skillId: null,
+    level: 1,
+    cooldownRemainingMs: 0,
+    cooldownTotalMs: 1000,
+    chargingUntilMs: 0,
+  }));
+  private consumableId: string | null = null;
+  private consumableRemaining = 0;
+  private consumableUsedCount = 0;
+  private damageDealt = 0;
+  private damageTaken = 0;
+  private healingDone = 0;
+  private skillsCast = 0;
+  private criticalHits = 0;
+  private highestHit = 0;
+  private regenAccumulator = 0;
+  private dotAccumulator = 0;
+  private enemyEffects: Array<{ type: 'poison' | 'burn' | 'slow'; remainingMs: number; potency: number }> = [];
+  private playerFuryUntilMs = 0;
+  private playerFuryBonus = 0;
+  private playerRegenUntilMs = 0;
+  private playerRegenBonus = 0;
+  private playerSpeedBoostUntilMs = 0;
+  private skillKeys: Array<Phaser.Input.Keyboard.Key | null> = [null, null, null, null];
+  private consumableKey: Phaser.Input.Keyboard.Key | null = null;
 
   private keyMap: Record<string, Phaser.Input.Keyboard.Key> = {};
   private arrowKeys!: Phaser.Types.Input.Keyboard.CursorKeys;
@@ -149,18 +209,96 @@ export class CombatScene extends Phaser.Scene {
     const { config } = this.hooks;
     this.isCoop = Boolean(config.coopSessionId);
     this.rng = createSeededRng(config.seed ?? Math.floor(Math.random() * 2147483640) + 1);
-    this.hp = config.maxHp;
-    this.maxHp = config.maxHp;
+
+    // Initialize RPG enemy & player stats
+    this.enemy =
+      config.rpg?.enemy ??
+      generateEnemyForBattle({
+        level: config.difficulty.level,
+        operator: config.operator,
+        resultValue: config.resultValue,
+        streak: config.streakAtStart,
+      });
+
+    this.enemyMaxHp = this.enemy.maxHp;
+    this.enemyHp = this.enemy.maxHp;
+    this.enemyPhase = 1;
+
+    this.playerStats = config.rpg?.playerStats ?? {
+      maxHp: config.maxHp || 24,
+      defense: 0,
+      attack: 10,
+      magicPower: 10,
+      speed: 215,
+      critChance: 0.08,
+      critDamage: 1.5,
+      regenPerSec: 0,
+      cooldownHaste: 0,
+    };
+
+    this.passives.clear();
+    if (config.rpg?.equippedGear) {
+      for (const slot of Object.values(config.rpg.equippedGear)) {
+        const eq = getEquipmentById(slot);
+        if (eq?.passiveId && eq.passiveId !== 'none') {
+          this.passives.add(eq.passiveId);
+        }
+      }
+    }
+
+    this.hp = this.playerStats.maxHp;
+    this.maxHp = this.playerStats.maxHp;
+    this.shieldHp = 0;
+    this.shieldUntilMs = 0;
+    this.divineGraceUsed = false;
     this.eliminated = false;
     this.elapsedMs = 0;
     this.playerSurvivalMs = 0;
     this.playerDodgedAtElim = 0;
     this.attacksDodged = 0;
+    this.damageDealt = 0;
+    this.damageTaken = 0;
+    this.healingDone = 0;
+    this.skillsCast = 0;
+    this.criticalHits = 0;
+    this.highestHit = 0;
+    this.regenAccumulator = 0;
+    this.dotAccumulator = 0;
+    this.enemyEffects = [];
+    this.playerFuryUntilMs = 0;
+    this.playerFuryBonus = 0;
+    this.playerRegenUntilMs = 0;
+    this.playerRegenBonus = 0;
+    this.playerSpeedBoostUntilMs = 0;
     this.ended = false;
     this.nextAttackAt = 580;
     this.attackWaveIndex = 0;
     this.lastStateSyncAt = 0;
     this.remoteHearts.clear();
+    this.bossStateText = this.enemy.taunts[0] ?? 'El enemigo te observa.';
+
+    const equipped = config.rpg?.equippedSkills ?? ['binary_slash', null, null, null];
+    const levels = config.rpg?.skillLevels ?? {};
+    this.skillSlots = equipped.map((skillId) => {
+      const s = getSkillById(skillId);
+      const lvl = skillId ? Math.max(1, levels[skillId] ?? 1) : 1;
+      const totalCd = s
+        ? Math.round(
+            getScaledSkillValues(s, lvl).cooldownMs * (1 - this.playerStats.cooldownHaste)
+          )
+        : 1000;
+      return {
+        skillId,
+        level: lvl,
+        cooldownRemainingMs: 0,
+        cooldownTotalMs: Math.max(350, totalCd),
+        chargingUntilMs: 0,
+      };
+    });
+
+    this.consumableId = config.rpg?.consumableId ?? null;
+    this.consumableRemaining = config.rpg?.consumableCount ?? 0;
+    this.consumableUsedCount = 0;
 
     const localParticipant = config.participants?.find((p) => p.user_id === config.localUserId);
     const localSlot = localParticipant?.slot_index ?? 0;
@@ -195,15 +333,28 @@ export class CombatScene extends Phaser.Scene {
     // Pure deep black backdrop
     this.cameras.main.setBackgroundColor('#050506');
 
-    // Crisp monochrome result sigil above the arena
+    // Crisp monochrome result sigil + enemy core above the arena
+    this.bossCoreSigil = this.add
+      .image(this.sceneW / 2, 34, 'enemy-core-sigil')
+      .setScale(this.enemy.isBoss ? 1.15 : 0.9)
+      .setTint(Phaser.Display.Color.HexStringToColor(this.enemy.accentColor).color)
+      .setAlpha(0.82);
+
+    this.tweens.add({
+      targets: this.bossCoreSigil,
+      angle: 360,
+      duration: this.enemy.isBoss ? 6500 : 10000,
+      repeat: -1,
+    });
+
     this.bossCoreText = this.add
-      .text(this.sceneW / 2, 54, `= ${config.formattedResult}`, {
+      .text(this.sceneW / 2, 70, `= ${config.formattedResult}`, {
         fontFamily: '"Silkscreen", monospace',
-        fontSize: '18px',
+        fontSize: '15px',
         color: '#f4f4f2',
       })
       .setOrigin(0.5)
-      .setAlpha(0.85);
+      .setAlpha(0.9);
 
     // Pure black arena interior + razor-clean 2px white border
     const arenaBg = this.add.graphics();
@@ -329,6 +480,11 @@ export class CombatScene extends Phaser.Scene {
       .setDepth(20)
       .setAlpha(this.eliminated ? 0.25 : 1);
 
+    this.shieldGraphics = this.add.graphics().setDepth(22);
+
+    // Visual Armor Overlay on Soul Core (respecting visibility toggles)
+    this.refreshSoulArmorOverlay();
+
     if (this.isCoop && localParticipant) {
       const localAvatarKey = ensureParticipantAvatarTexture(
         this,
@@ -404,11 +560,18 @@ export class CombatScene extends Phaser.Scene {
     this.customAddedKeys = [];
 
     const kb = this.hooks.keyBindings;
+    const digitNames = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE'];
     const mapCode = (code: string): number => {
-      let upper = code.toUpperCase();
+      let upper = (code || 'W').toUpperCase();
       if (upper.startsWith('KEY')) upper = upper.slice(3);
-      else if (upper.startsWith('DIGIT')) upper = upper.slice(5);
-      else if (upper.startsWith('ARROW')) upper = upper.slice(5);
+      else if (upper.startsWith('DIGIT')) {
+        const idx = Number(upper.slice(5));
+        upper = Number.isInteger(idx) && idx >= 0 && idx <= 9 ? digitNames[idx] : upper;
+      } else if (upper.startsWith('ARROW')) {
+        upper = upper.slice(5);
+      } else if (upper === ' ') {
+        upper = 'SPACE';
+      }
       const codes = Phaser.Input.Keyboard.KeyCodes as unknown as Record<string, number>;
       return codes[upper] ?? Phaser.Input.Keyboard.KeyCodes.W;
     };
@@ -429,6 +592,64 @@ export class CombatScene extends Phaser.Scene {
       s: register(Phaser.Input.Keyboard.KeyCodes.S),
       d: register(Phaser.Input.Keyboard.KeyCodes.D),
     };
+
+    this.skillKeys = [
+      register(mapCode(kb.skill1 || 'Digit1')),
+      register(mapCode(kb.skill2 || 'Digit2')),
+      register(mapCode(kb.skill3 || 'Digit3')),
+      register(mapCode(kb.skill4 || 'Digit4')),
+    ];
+    this.consumableKey = register(mapCode(kb.consumable || 'KeyQ'));
+  }
+
+  private refreshSoulArmorOverlay(): void {
+    const rpg = this.hooks.config.rpg;
+    if (!rpg || !this.player) return;
+
+    const vis = rpg.visibleGear;
+    const helm = vis.helmet ? getEquipmentById(rpg.equippedGear.helmet) : null;
+    const chest = vis.chest ? getEquipmentById(rpg.equippedGear.chest) : null;
+    const gloves = vis.gloves ? getEquipmentById(rpg.equippedGear.gloves) : null;
+    const boots = vis.boots ? getEquipmentById(rpg.equippedGear.boots) : null;
+    const acc1 = vis.accessories ? getEquipmentById(rpg.equippedGear.accessory1) : null;
+    const acc2 = vis.accessories ? getEquipmentById(rpg.equippedGear.accessory2) : null;
+    const accColor = acc1?.visualStyle.primaryColor ?? acc2?.visualStyle.primaryColor ?? null;
+
+    const hasAny = Boolean(helm || chest || gloves || boots || accColor);
+    if (!hasAny) {
+      this.soulArmorSprite?.destroy();
+      this.soulArmorSprite = null;
+      return;
+    }
+
+    const texKey = buildSoulArmorTexture(this, 'soul-armor-local', {
+      helmet: helm
+        ? {
+            primary: helm.visualStyle.primaryColor,
+            trim: helm.visualStyle.trimColor,
+            pattern: helm.visualStyle.pattern,
+          }
+        : null,
+      chest: chest
+        ? {
+            primary: chest.visualStyle.primaryColor,
+            secondary: chest.visualStyle.secondaryColor,
+            pattern: chest.visualStyle.pattern,
+          }
+        : null,
+      gloves: gloves ? { primary: gloves.visualStyle.primaryColor } : null,
+      boots: boots ? { primary: boots.visualStyle.primaryColor } : null,
+      accessoryColor: accColor,
+    });
+
+    if (!this.soulArmorSprite) {
+      this.soulArmorSprite = this.add
+        .image(this.player.x, this.player.y, texKey)
+        .setScale(0.76)
+        .setDepth(19);
+    } else {
+      this.soulArmorSprite.setTexture(texKey);
+    }
   }
 
   public applyRemoteHeartPosition(
@@ -538,15 +759,92 @@ export class CombatScene extends Phaser.Scene {
     const dt = Math.min(delta, 50);
     this.elapsedMs += dt;
     if (!this.eliminated) {
-      this.playerSurvivalMs = Math.min(
-        this.hooks.config.difficulty.durationMs,
-        Math.round(this.elapsedMs)
-      );
+      this.playerSurvivalMs = Math.round(this.elapsedMs);
     }
+
+    // Check keyboard skill & consumable inputs
+    if (!this.eliminated) {
+      for (let i = 0; i < 4; i++) {
+        const k = this.skillKeys[i];
+        if (k && Phaser.Input.Keyboard.JustDown(k)) {
+          this.triggerSkillSlot(i as 0 | 1 | 2 | 3);
+        }
+      }
+      if (this.consumableKey && Phaser.Input.Keyboard.JustDown(this.consumableKey)) {
+        this.triggerConsumable();
+      }
+    }
+
+    // Tick skill cooldowns
+    for (const slot of this.skillSlots) {
+      if (slot.cooldownRemainingMs > 0) {
+        slot.cooldownRemainingMs = Math.max(0, slot.cooldownRemainingMs - dt);
+      }
+    }
+
+    // Expire shield if duration ended
+    if (this.shieldHp > 0 && this.elapsedMs >= this.shieldUntilMs) {
+      this.shieldHp = 0;
+    }
+
+    // Passive & active HP regeneration
+    if (!this.eliminated && this.hp < this.maxHp) {
+      const bonusRegen = this.elapsedMs < this.playerRegenUntilMs ? this.playerRegenBonus : 0;
+      const totalRegen = this.playerStats.regenPerSec + bonusRegen;
+      if (totalRegen > 0) {
+        this.regenAccumulator += (totalRegen * dt) / 1000;
+        if (this.regenAccumulator >= 1) {
+          const healPts = Math.floor(this.regenAccumulator);
+          this.regenAccumulator -= healPts;
+          this.healPlayer(healPts, false);
+        }
+      }
+    }
+
+    // Enemy DoT status ticks (Poison & Burn every 800ms)
+    this.enemyEffects = this.enemyEffects.filter((ef) => {
+      ef.remainingMs -= dt;
+      return ef.remainingMs > 0;
+    });
+    if (this.enemyEffects.length > 0 && this.enemyHp > 0) {
+      this.dotAccumulator += dt;
+      if (this.dotAccumulator >= 800) {
+        this.dotAccumulator -= 800;
+        for (const ef of this.enemyEffects) {
+          if (ef.type === 'poison' || ef.type === 'burn') {
+            this.applyDamageToEnemy(
+              ef.potency,
+              false,
+              ef.type === 'poison' ? '#4ade80' : '#fb923c',
+              ef.type === 'poison' ? 'VENENO' : 'QUEMADURA'
+            );
+          }
+        }
+      }
+    }
+
+    if (this.ended) return;
 
     this.updatePlayerMovement();
     this.updateRemoteHearts();
     this.updateProjectiles(dt);
+
+    if (this.soulArmorSprite) {
+      this.soulArmorSprite.setPosition(this.player.x, this.player.y);
+      this.soulArmorSprite.setAlpha(this.player.alpha);
+    }
+
+    // Draw shield / charge aura around player soul
+    this.shieldGraphics.clear();
+    if (!this.eliminated && this.shieldHp > 0) {
+      this.shieldGraphics.lineStyle(2, 0x38bdf8, 0.85);
+      this.shieldGraphics.strokeCircle(this.player.x, this.player.y, 17);
+    }
+    const isCharging = this.skillSlots.some((s) => s.chargingUntilMs > this.elapsedMs);
+    if (!this.eliminated && isCharging) {
+      this.shieldGraphics.lineStyle(2, 0xfde047, 0.9);
+      this.shieldGraphics.strokeCircle(this.player.x, this.player.y, 21);
+    }
 
     if (this.localLabel) {
       this.localLabel.setPosition(this.player.x, this.player.y - 18);
@@ -566,11 +864,6 @@ export class CombatScene extends Phaser.Scene {
     if (this.isCoop && !this.eliminated && this.elapsedMs - this.lastStateSyncAt >= 2600) {
       this.lastStateSyncAt = this.elapsedMs;
       this.hooks.onCoopStateChange?.(this.hp, true, this.playerSurvivalMs, this.attacksDodged);
-    }
-
-    if (this.elapsedMs >= this.hooks.config.difficulty.durationMs) {
-      this.triggerVictory();
-      return;
     }
 
     if (this.elapsedMs >= this.nextAttackAt) {
@@ -606,7 +899,8 @@ export class CombatScene extends Phaser.Scene {
       body.setVelocity(0, 0);
       return;
     }
-    const speed = 215;
+    const speedBoost = this.elapsedMs < this.playerSpeedBoostUntilMs ? 1.15 : 1;
+    const speed = this.playerStats.speed * speedBoost;
 
     let vx = 0;
     let vy = 0;
@@ -730,12 +1024,9 @@ export class CombatScene extends Phaser.Scene {
         ? attackId
         : pool[Math.floor(this.rng() * pool.length)];
 
-    const progressRatio = Math.min(1, this.elapsedMs / Math.max(1, difficulty.durationMs));
-    const activePhase = Math.min(
-      difficulty.phaseCount,
-      1 + Math.floor(progressRatio * difficulty.phaseCount)
-    );
-    const tempoFactor = 1 + (activePhase - 1) * 0.05;
+    const activePhase = this.enemyPhase;
+    const isSlowed = this.enemyEffects.some((e) => e.type === 'slow');
+    const tempoFactor = (1 + (activePhase - 1) * 0.08) * (isSlowed ? 0.8 : 1);
 
     this.attackWaveIndex++;
     this.currentAttackLabel =
@@ -743,15 +1034,16 @@ export class CombatScene extends Phaser.Scene {
         ? `${ATTACK_LABELS[chosen]} · F${activePhase}`
         : ATTACK_LABELS[chosen];
     this.nextAttackAt =
-      this.elapsedMs + Math.round(difficulty.attackIntervalMs / tempoFactor) + 650;
+      this.elapsedMs + Math.round(difficulty.attackIntervalMs / tempoFactor) + 520;
 
     if (this.attackWaveIndex > 1) {
       this.attacksDodged++;
       if (this.attackWaveIndex % 2 === 0) {
         this.bossStateText =
           activePhase >= 3
-            ? 'Fase crítica: las manos combinan secuencias exactas.'
-            : BOSS_QUIPS[this.attackWaveIndex % BOSS_QUIPS.length];
+            ? this.enemy.taunts[2] ?? 'Fase crítica: las manos combinan secuencias exactas.'
+            : this.enemy.taunts[this.attackWaveIndex % this.enemy.taunts.length] ??
+              BOSS_QUIPS[this.attackWaveIndex % BOSS_QUIPS.length];
         this.tweens.add({
           targets: [this.leftHand, this.rightHand],
           scale: 1.2,
@@ -1310,8 +1602,45 @@ export class CombatScene extends Phaser.Scene {
 
     projObj.destroy();
 
-    this.hp = Math.max(0, this.hp - 4);
-    this.invulnerableUntil = this.elapsedMs + 950;
+    const baseIncoming = this.enemy.attackDamage;
+    let mitigated = Math.max(1, Math.round(baseIncoming - this.playerStats.defense * 0.45));
+    if (this.passives.has('iron_fortress') && this.hp < this.maxHp * 0.45) {
+      mitigated = Math.max(1, Math.round(mitigated * 0.75));
+    }
+
+    if (this.shieldHp > 0) {
+      const absorbed = Math.min(this.shieldHp, mitigated);
+      this.shieldHp -= absorbed;
+      mitigated -= absorbed;
+      if (absorbed > 0) {
+        this.spawnFloatingText(this.player.x, this.player.y - 16, `-${absorbed} ESC`, '#38bdf8', 11);
+      }
+    }
+
+    if (mitigated > 0) {
+      // Divine Grace passive: survive lethal hit once per battle
+      if (this.hp - mitigated <= 0 && this.passives.has('divine_grace') && !this.divineGraceUsed) {
+        this.divineGraceUsed = true;
+        const reviveHp = Math.max(6, Math.round(this.maxHp * 0.35));
+        this.hp = reviveHp;
+        this.clearProjectilesNearPlayer(110);
+        this.spawnFloatingText(this.player.x, this.player.y - 22, 'GRACIA DIVINA!', '#fde047', 12);
+        soundEngine.playSkillSound('skill_heal');
+      } else {
+        this.hp = Math.max(0, this.hp - mitigated);
+        this.damageTaken += mitigated;
+        this.spawnFloatingText(this.player.x, this.player.y - 14, `-${mitigated}`, '#c82832', 12);
+      }
+    }
+
+    // Thorns passive reflects damage to enemy
+    if (this.passives.has('thorns') && this.hp > 0) {
+      const thornsDmg = Math.max(3, Math.round(this.playerStats.defense * 0.6 + 4));
+      this.applyDamageToEnemy(thornsDmg, false, '#c084fc', 'ESPINAS');
+    }
+
+    const extraIframes = this.passives.has('chrono_step') ? 250 : 0;
+    this.invulnerableUntil = this.elapsedMs + 950 + extraIframes;
     soundEngine.playPlayerHit();
 
     // Red impact sparks strictly for heart damage
@@ -1387,6 +1716,387 @@ export class CombatScene extends Phaser.Scene {
     }
   }
 
+  public triggerSkillSlot(slotIndex: 0 | 1 | 2 | 3): void {
+    if (this.ended || this.eliminated || !this.sceneCreated) return;
+    const slot = this.skillSlots[slotIndex];
+    if (!slot || !slot.skillId) return;
+    if (slot.cooldownRemainingMs > 0 || slot.chargingUntilMs > this.elapsedMs) return;
+
+    const skill = getSkillById(slot.skillId);
+    if (!skill) return;
+
+    const scaled = getScaledSkillValues(skill, slot.level);
+    const effectiveCd = Math.max(
+      350,
+      Math.round(scaled.cooldownMs * (1 - this.playerStats.cooldownHaste))
+    );
+    slot.cooldownTotalMs = effectiveCd;
+    slot.cooldownRemainingMs = effectiveCd;
+    this.skillsCast += 1;
+
+    // Charged skills wait briefly before unleashing amplified blast
+    if (skill.chargeMs && skill.chargeMs > 0) {
+      const chargeDur = slot.level >= 3 ? Math.round(skill.chargeMs * 0.68) : skill.chargeMs;
+      slot.chargingUntilMs = this.elapsedMs + chargeDur;
+      this.spawnFloatingText(this.player.x, this.player.y - 20, 'CARGANDO...', '#fde047', 10);
+      this.scheduleSafe(chargeDur, () => {
+        if (!this.eliminated && !this.ended) {
+          this.executeSkill(skill, slot.level);
+        }
+      });
+      this.emitTelemetry(true);
+      return;
+    }
+
+    this.executeSkill(skill, slot.level);
+    this.emitTelemetry(true);
+  }
+
+  public triggerConsumable(): void {
+    if (this.ended || this.eliminated || !this.sceneCreated) return;
+    if (!this.consumableId || this.consumableRemaining <= 0) return;
+    const cons = CONSUMABLES_BY_ID[this.consumableId];
+    if (!cons) return;
+
+    this.consumableRemaining -= 1;
+    this.consumableUsedCount += 1;
+
+    switch (cons.effectType) {
+      case 'heal_hp':
+        this.healPlayer(cons.potency, true);
+        soundEngine.playSkillSound('skill_heal');
+        break;
+      case 'cooldown_reset':
+        for (const s of this.skillSlots) s.cooldownRemainingMs = 0;
+        this.spawnFloatingText(this.player.x, this.player.y - 20, 'CD REINICIADO!', '#38bdf8', 11);
+        soundEngine.playSkillSound('skill_magic');
+        break;
+      case 'attack_boost':
+        this.playerFuryUntilMs = this.elapsedMs + (cons.durationMs ?? 8000);
+        this.playerFuryBonus = cons.potency;
+        this.spawnFloatingText(this.player.x, this.player.y - 20, 'FURIA +35%!', '#f59e0b', 11);
+        soundEngine.playSkillSound('skill_charged');
+        break;
+      case 'shield_grant':
+        this.shieldHp += cons.potency;
+        this.shieldUntilMs = Math.max(this.shieldUntilMs, this.elapsedMs + (cons.durationMs ?? 8000));
+        this.spawnFloatingText(this.player.x, this.player.y - 20, `+${cons.potency} ESCUDO`, '#38bdf8', 11);
+        soundEngine.playSkillSound('skill_shield');
+        break;
+      case 'regen_boost':
+        this.playerRegenUntilMs = this.elapsedMs + (cons.durationMs ?? 6000);
+        this.playerRegenBonus = cons.potency;
+        soundEngine.playSkillSound('skill_heal');
+        break;
+    }
+
+    this.emitTelemetry(true);
+  }
+
+  private executeSkill(skill: SkillDefinition, level: number): void {
+    const scaled = getScaledSkillValues(skill, level);
+    soundEngine.playSkillSound(skill.soundKey);
+
+    if (skill.id === 'vector_barrage' && level >= 3) {
+      this.playerSpeedBoostUntilMs = this.elapsedMs + 2200;
+    }
+    if (skill.id === 'arcane_integral' && level >= 5) {
+      for (const s of this.skillSlots) {
+        if (s.skillId !== skill.id && s.cooldownRemainingMs > 0) {
+          s.cooldownRemainingMs = Math.max(0, s.cooldownRemainingMs - 400);
+        }
+      }
+    }
+    if (skill.id === 'abyssal_zero' && level >= 3) {
+      this.invulnerableUntil = Math.max(this.invulnerableUntil, this.elapsedMs + 1200);
+    }
+
+    // Clear nearby enemy projectiles for AoE / Shield / Ultimate skills
+    if (skill.clearsEnemyProjectiles || (skill.id === 'parity_barrier' && level >= 3)) {
+      const radius = skill.category === 'ultimate' ? 260 : skill.category === 'aoe' ? 145 : 72;
+      this.clearProjectilesNearPlayer(radius);
+    }
+
+    // Healing
+    if (scaled.heal > 0) {
+      const bonusHeal = skill.id === 'minor_patch' && level >= 5 ? Math.round(scaled.heal * 0.3) : 0;
+      this.healPlayer(scaled.heal + bonusHeal, true);
+    }
+
+    // Shield
+    if (scaled.shield > 0) {
+      const shieldBonus = skill.id === 'parity_barrier' && level >= 5 ? Math.round(scaled.shield * 0.5) : 0;
+      this.shieldHp += scaled.shield + shieldBonus;
+      this.shieldUntilMs = Math.max(
+        this.shieldUntilMs,
+        this.elapsedMs + (skill.statusEffect?.durationMs ?? 5000)
+      );
+      this.spawnFloatingText(
+        this.player.x,
+        this.player.y - 18,
+        `+${scaled.shield + shieldBonus} ESC`,
+        skill.accentColor,
+        11
+      );
+    }
+
+    // Apply player buff status
+    if (skill.statusEffect?.target === 'player') {
+      if (skill.statusEffect.type === 'regen') {
+        this.playerRegenUntilMs = this.elapsedMs + skill.statusEffect.durationMs;
+        this.playerRegenBonus = scaled.statusPotency;
+      }
+    }
+
+    // Damage calculation
+    if (scaled.damage > 0) {
+      let statBonus = 0;
+      if (skill.scalingStat === 'attack') statBonus = this.playerStats.attack * 1.15;
+      else if (skill.scalingStat === 'magicPower') statBonus = this.playerStats.magicPower * 1.2;
+      else if (skill.scalingStat === 'maxHp') statBonus = this.playerStats.maxHp * 0.35;
+      else statBonus = (this.playerStats.attack + this.playerStats.magicPower) * 0.65;
+
+      let rawDmg = scaled.damage + statBonus;
+      if (this.elapsedMs < this.playerFuryUntilMs) {
+        rawDmg *= 1 + this.playerFuryBonus;
+      }
+      if (this.passives.has('executioner') && this.enemyHp < this.enemyMaxHp * 0.4) {
+        rawDmg *= 1.18;
+      }
+      if (skill.id === 'binary_slash' && level >= 5) {
+        rawDmg *= 1.25;
+      }
+      if (skill.id === 'omega_singularity' && level >= 5) {
+        rawDmg *= 1.45;
+      }
+
+      const defenseMitigation =
+        skill.id === 'heavy_divisor' && level >= 5 ? this.enemy.defense * 0.35 : this.enemy.defense * 0.6;
+      let finalDmg = Math.max(4, Math.round(rawDmg - defenseMitigation));
+
+      const totalCritChance = Math.min(0.95, this.playerStats.critChance + scaled.critBonus);
+      const isCrit =
+        (skill.id === 'pulse_matrix' && level >= 5) || Math.random() < totalCritChance;
+
+      if (isCrit) {
+        finalDmg = Math.round(finalDmg * this.playerStats.critDamage);
+        this.criticalHits += 1;
+        soundEngine.playCriticalHit();
+        if (this.passives.has('vampiric') || (skill.id === 'infinity_storm' && level >= 5)) {
+          this.healPlayer(1, false);
+        }
+      }
+
+      this.playSkillVisual(skill, scaled.projectileCount);
+
+      // Apply enemy debuffs / DoT
+      if (skill.statusEffect?.target === 'enemy') {
+        const dur =
+          skill.id === 'acid_remainder' && level >= 3
+            ? 6000
+            : skill.statusEffect.durationMs;
+        this.enemyEffects.push({
+          type: skill.statusEffect.type === 'burn' ? 'burn' : 'poison',
+          remainingMs: dur,
+          potency: Math.max(2, Math.round(scaled.statusPotency + this.playerStats.magicPower * 0.15)),
+        });
+        if (skill.category === 'poison') {
+          this.enemyEffects.push({ type: 'slow', remainingMs: 3200, potency: 1 });
+        }
+      } else if (this.passives.has('ember_aura') && Math.random() < 0.38) {
+        this.enemyEffects.push({ type: 'burn', remainingMs: 3200, potency: 4 });
+      }
+
+      this.applyDamageToEnemy(finalDmg, isCrit, skill.accentColor);
+      if (this.isCoop) {
+        this.hooks.onCoopBossDamage?.(finalDmg);
+      }
+    } else {
+      this.playSkillVisual(skill, 1);
+    }
+  }
+
+  public applyRemoteBossDamage(damage: number): void {
+    if (this.ended || damage <= 0) return;
+    this.applyDamageToEnemy(damage, false, '#b8b8c0', 'ALIADO');
+  }
+
+  private applyDamageToEnemy(
+    amount: number,
+    isCrit: boolean,
+    colorHex: string,
+    tag?: string
+  ): void {
+    if (this.ended || amount <= 0) return;
+    this.enemyHp = Math.max(0, this.enemyHp - amount);
+    this.damageDealt += amount;
+    if (amount > this.highestHit) this.highestHit = amount;
+
+    soundEngine.playEnemyHit();
+
+    const targetX = this.sceneW / 2 + (Math.random() - 0.5) * 38;
+    const targetY = 46 + (Math.random() - 0.5) * 16;
+    const label = tag ? `${tag} -${amount}` : isCrit ? `CRIT! -${amount}` : `-${amount}`;
+    this.spawnFloatingText(targetX, targetY, label, isCrit ? '#fde047' : colorHex, isCrit ? 14 : 12);
+
+    // Core recoil flash
+    this.tweens.add({
+      targets: [this.bossCoreSigil, this.bossCoreText],
+      scale: isCrit ? 1.24 : 1.12,
+      duration: 90,
+      yoyo: true,
+    });
+
+    if (isCrit && this.hooks.screenShakeEnabled && !this.hooks.reduceMotion) {
+      this.cameras.main.shake(90, 0.004);
+    }
+
+    // Check Boss Phase Transition
+    const hpRatio = this.enemyHp / Math.max(1, this.enemyMaxHp);
+    const nextPhase =
+      this.enemy.phaseCount >= 3
+        ? hpRatio <= 0.34
+          ? 3
+          : hpRatio <= 0.67
+          ? 2
+          : 1
+        : this.enemy.phaseCount === 2
+        ? hpRatio <= 0.5
+          ? 2
+          : 1
+        : 1;
+
+    if (nextPhase > this.enemyPhase && this.enemyHp > 0) {
+      this.enemyPhase = nextPhase;
+      soundEngine.playBossPhase();
+      this.clearProjectilesNearPlayer(95);
+      this.bossStateText =
+        this.enemy.taunts[nextPhase - 1] ?? `FASE ${nextPhase}: ¡Poder liberado!`;
+      this.spawnFloatingText(
+        this.sceneW / 2,
+        92,
+        `FASE ${nextPhase}!`,
+        '#c82832',
+        14
+      );
+      if (this.enemyPhase >= 2) {
+        this.bossCoreSigil.setTint(0xf59e0b);
+      }
+      if (this.enemyPhase >= 3) {
+        this.bossCoreSigil.setTint(0xc82832);
+      }
+    }
+
+    if (this.enemyHp <= 0) {
+      this.triggerVictory();
+    } else {
+      this.emitTelemetry(false);
+    }
+  }
+
+  private healPlayer(amount: number, showText: boolean): void {
+    if (this.ended || this.eliminated || amount <= 0) return;
+    const before = this.hp;
+    this.hp = Math.min(this.maxHp, this.hp + amount);
+    const actual = this.hp - before;
+    this.healingDone += actual;
+    if (showText) {
+      this.spawnFloatingText(this.player.x, this.player.y - 18, `+${actual || amount} HP`, '#4ade80', 12);
+    }
+  }
+
+  private clearProjectilesNearPlayer(radius: number): void {
+    const px = this.player.x;
+    const py = this.player.y;
+    for (const obj of this.projectiles.getChildren().slice()) {
+      const sprite = obj as Phaser.GameObjects.Image | Phaser.GameObjects.Text;
+      if (Math.hypot(sprite.x - px, sprite.y - py) <= radius) {
+        const spark = this.add.image(sprite.x, sprite.y, 'pixel-spark').setTint(0xf4f4f2).setDepth(24);
+        this.tweens.add({
+          targets: spark,
+          alpha: 0,
+          scale: 1.6,
+          duration: 180,
+          onComplete: () => spark.destroy(),
+        });
+        obj.destroy();
+      }
+    }
+  }
+
+  private spawnFloatingText(x: number, y: number, text: string, color: string, size = 12): void {
+    const txt = this.add
+      .text(x, y, text, {
+        fontFamily: '"Silkscreen", monospace',
+        fontSize: `${size}px`,
+        color,
+        stroke: '#050506',
+        strokeThickness: 3,
+      })
+      .setOrigin(0.5)
+      .setDepth(30);
+
+    this.tweens.add({
+      targets: txt,
+      y: y - 24,
+      alpha: 0,
+      duration: 620,
+      ease: 'Cubic.easeOut',
+      onComplete: () => txt.destroy(),
+    });
+  }
+
+  private playSkillVisual(skill: SkillDefinition, projCount: number): void {
+    const colorNum = Phaser.Display.Color.HexStringToColor(skill.accentColor).color;
+    const px = this.player.x;
+    const py = this.player.y;
+    const tx = this.sceneW / 2;
+    const ty = 48;
+
+    if (skill.visualStyle === 'shockwave' || skill.visualStyle === 'supernova' || skill.visualStyle === 'aegis_barrier' || skill.visualStyle === 'vital_pulse') {
+      const ring = this.add.circle(px, py, 10).setStrokeStyle(2.5, colorNum, 0.95).setDepth(23);
+      const maxScale = skill.visualStyle === 'supernova' ? 18 : skill.visualStyle === 'shockwave' ? 12 : 4.5;
+      this.tweens.add({
+        targets: ring,
+        scale: maxScale,
+        alpha: 0,
+        duration: skill.visualStyle === 'supernova' ? 420 : 280,
+        onComplete: () => ring.destroy(),
+      });
+    }
+
+    if (skill.visualStyle === 'charged_beam') {
+      const beam = this.add.line(0, 0, px, py, tx, ty, colorNum, 0.95).setOrigin(0).setLineWidth(5).setDepth(23);
+      this.tweens.add({
+        targets: beam,
+        alpha: 0,
+        duration: 260,
+        onComplete: () => beam.destroy(),
+      });
+      return;
+    }
+
+    const bolts = Math.max(1, Math.min(8, projCount));
+    const tex = skill.visualStyle === 'slash' || skill.visualStyle === 'heavy_slash' ? 'skill-slash' : 'skill-bolt';
+    for (let i = 0; i < bolts; i++) {
+      const offsetX = (i - (bolts - 1) / 2) * 14;
+      const proj = this.add
+        .image(px + offsetX * 0.5, py - 8, tex)
+        .setTint(colorNum)
+        .setDepth(23)
+        .setRotation(Phaser.Math.Angle.Between(px, py, tx, ty));
+
+      this.tweens.add({
+        targets: proj,
+        x: tx + offsetX,
+        y: ty,
+        duration: 210 + i * 25,
+        ease: 'Cubic.easeIn',
+        onComplete: () => proj.destroy(),
+      });
+    }
+  }
+
   private clearAllCombatTimersAndBullets(): void {
     for (const t of this.activeTimers) {
       t.remove(false);
@@ -1415,7 +2125,7 @@ export class CombatScene extends Phaser.Scene {
     });
 
     this.tweens.add({
-      targets: [this.leftHand, this.rightHand, this.bossCoreText],
+      targets: [this.leftHand, this.rightHand, this.bossCoreText, this.bossCoreSigil],
       y: '-=26',
       alpha: 0,
       scale: 0.78,
@@ -1436,8 +2146,8 @@ export class CombatScene extends Phaser.Scene {
       });
     }
 
-    this.currentAttackLabel = 'ECUACIÓN RESUELTA';
-    this.bossStateText = 'LA MANO DEL RESULTADO se disipa en silencio.';
+    this.currentAttackLabel = 'ENEMIGO DERROTADO';
+    this.bossStateText = `${this.enemy.name} ha sido vencido.`;
     this.emitTelemetry(true);
 
     this.time.delayedCall(740, () => {
@@ -1472,9 +2182,7 @@ export class CombatScene extends Phaser.Scene {
     const survivalMs =
       this.isCoop && this.eliminated
         ? this.playerSurvivalMs
-        : won
-        ? durationMs
-        : Math.min(durationMs, Math.round(this.elapsedMs));
+        : Math.max(1000, Math.round(this.elapsedMs));
     const effectiveDodged =
       this.isCoop && this.eliminated ? this.playerDodgedAtElim : this.attacksDodged;
     const aliveAtEnd = won && !this.eliminated && this.hp > 0;
@@ -1482,11 +2190,11 @@ export class CombatScene extends Phaser.Scene {
     const preview = computeIndividualRewardPreview({
       difficultyLevel: diff,
       durationMs,
-      survivalMs,
+      survivalMs: won ? durationMs : Math.min(durationMs, survivalMs),
       alive: aliveAtEnd,
       teamWon: won,
       allSurvived: false,
-      hpRemaining: aliveAtEnd ? this.hp : 0,
+      hpRemaining: aliveAtEnd ? Math.min(50, this.hp) : 0,
       attacksDodged: effectiveDodged,
       streak: config.streakAtStart,
     });
@@ -1504,20 +2212,93 @@ export class CombatScene extends Phaser.Scene {
       maxHp: this.maxHp,
       attacksDodged: effectiveDodged,
       rewardPoints: preview.rewardPoints,
-      phaseReached: preview.phaseReached,
-      phaseProgress: preview.phaseProgress,
+      phaseReached: this.enemyPhase,
+      phaseProgress: Math.round((1 - this.enemyHp / Math.max(1, this.enemyMaxHp)) * 100),
+      enemyName: this.enemy.name,
+      enemyIsBoss: this.enemy.isBoss,
+      enemyHpRemaining: this.enemyHp,
+      enemyMaxHp: this.enemyMaxHp,
+      damageDealt: this.damageDealt,
+      damageTaken: this.damageTaken,
+      healingDone: this.healingDone,
+      skillsCast: this.skillsCast,
+      criticalHits: this.criticalHits,
+      highestHit: this.highestHit,
+      consumableUsedCount: this.consumableUsedCount,
     };
   }
 
   private emitTelemetry(force: boolean): void {
     if (!force && this.elapsedMs - this.lastTelemetryAt < 65) return;
     this.lastTelemetryAt = this.elapsedMs;
+
+    const skillSlots: SkillSlotTelemetry[] = this.skillSlots.map((s, idx) => ({
+      slotIndex: idx,
+      skillId: s.skillId,
+      level: s.level,
+      cooldownRemainingMs: Math.round(s.cooldownRemainingMs),
+      cooldownTotalMs: s.cooldownTotalMs,
+      charging: s.chargingUntilMs > this.elapsedMs,
+    }));
+
+    const activeEffects: ActiveStatusSnapshot[] = [];
+    if (this.shieldHp > 0 && this.elapsedMs < this.shieldUntilMs) {
+      activeEffects.push({
+        type: 'shield',
+        target: 'player',
+        remainingMs: Math.round(this.shieldUntilMs - this.elapsedMs),
+        potency: this.shieldHp,
+      });
+    }
+    if (this.elapsedMs < this.playerFuryUntilMs) {
+      activeEffects.push({
+        type: 'fury',
+        target: 'player',
+        remainingMs: Math.round(this.playerFuryUntilMs - this.elapsedMs),
+        potency: Math.round(this.playerFuryBonus * 100),
+      });
+    }
+    if (this.elapsedMs < this.playerRegenUntilMs) {
+      activeEffects.push({
+        type: 'regen',
+        target: 'player',
+        remainingMs: Math.round(this.playerRegenUntilMs - this.elapsedMs),
+        potency: this.playerRegenBonus,
+      });
+    }
+    for (const ef of this.enemyEffects) {
+      activeEffects.push({
+        type: ef.type,
+        target: 'enemy',
+        remainingMs: Math.round(ef.remainingMs),
+        potency: ef.potency,
+      });
+    }
+
     this.hooks.onTelemetry({
       hp: this.hp,
       maxHp: this.maxHp,
+      shieldHp: this.shieldHp,
+      enemyHp: this.enemyHp,
+      enemyMaxHp: this.enemyMaxHp,
+      enemyName: this.enemy.name,
+      enemyTitle: this.enemy.title,
+      enemyLevel: this.enemy.level,
+      enemyIsBoss: this.enemy.isBoss,
+      enemyPhase: this.enemyPhase,
+      enemyPhaseCount: this.enemy.phaseCount,
       elapsedMs: this.elapsedMs,
       durationMs: this.hooks.config.difficulty.durationMs,
       attacksDodged: this.attacksDodged,
+      damageDealt: this.damageDealt,
+      damageTaken: this.damageTaken,
+      healingDone: this.healingDone,
+      skillsCast: this.skillsCast,
+      criticalHits: this.criticalHits,
+      highestHit: this.highestHit,
+      consumableRemaining: this.consumableRemaining,
+      skillSlots,
+      activeEffects,
       currentAttackLabel: this.currentAttackLabel,
       bossStateText: this.bossStateText,
     });

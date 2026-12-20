@@ -7,6 +7,11 @@ export interface KeyBindings {
   down: string;
   left: string;
   right: string;
+  skill1: string;
+  skill2: string;
+  skill3: string;
+  skill4: string;
+  consumable: string;
 }
 
 export interface GameSettings {
@@ -50,6 +55,11 @@ export const DEFAULT_SETTINGS: GameSettings = {
       down: 'KeyS',
       left: 'KeyA',
       right: 'KeyD',
+      skill1: 'Digit1',
+      skill2: 'Digit2',
+      skill3: 'Digit3',
+      skill4: 'Digit4',
+      consumable: 'KeyQ',
     },
   },
 };
@@ -311,6 +321,31 @@ export interface DifficultyProfile {
   streakBonusLevel: number;
 }
 
+import type {
+  CombatStats,
+  EnemyTemplate,
+  EquipmentSlot,
+  RpgBattleRewardSummary,
+  StatusEffectType,
+  VisualVisibilityPrefs,
+} from './rpg';
+
+export interface ActiveStatusSnapshot {
+  type: StatusEffectType;
+  target: 'player' | 'enemy';
+  remainingMs: number;
+  potency: number;
+}
+
+export interface SkillSlotTelemetry {
+  slotIndex: number;
+  skillId: string | null;
+  level: number;
+  cooldownRemainingMs: number;
+  cooldownTotalMs: number;
+  charging: boolean;
+}
+
 export interface BattleConfig {
   expression: string;
   formattedResult: string;
@@ -325,14 +360,42 @@ export interface BattleConfig {
   startAtMs?: number;
   participants?: GameSessionParticipant[];
   localUserId?: string;
+  rpg?: {
+    playerStats: CombatStats;
+    equippedSkills: [string | null, string | null, string | null, string | null];
+    skillLevels: Record<string, number>;
+    equippedGear: Record<EquipmentSlot, string | null>;
+    visibleGear: VisualVisibilityPrefs;
+    consumableId: string | null;
+    consumableCount: number;
+    enemy: EnemyTemplate;
+  };
 }
 
 export interface BattleTelemetry {
   hp: number;
   maxHp: number;
+  shieldHp?: number;
+  enemyHp: number;
+  enemyMaxHp: number;
+  enemyName: string;
+  enemyTitle: string;
+  enemyLevel: number;
+  enemyIsBoss: boolean;
+  enemyPhase: number;
+  enemyPhaseCount: number;
   elapsedMs: number;
   durationMs: number;
   attacksDodged: number;
+  damageDealt: number;
+  damageTaken: number;
+  healingDone: number;
+  skillsCast: number;
+  criticalHits: number;
+  highestHit: number;
+  consumableRemaining: number;
+  skillSlots: SkillSlotTelemetry[];
+  activeEffects: ActiveStatusSnapshot[];
   currentAttackLabel: string;
   bossStateText: string;
 }
@@ -358,4 +421,17 @@ export interface BattleResult {
   phaseReached?: number;
   phaseProgress?: number;
   coopParticipants?: GameSessionParticipant[];
+  // RPG combat summary
+  enemyName?: string;
+  enemyIsBoss?: boolean;
+  enemyHpRemaining?: number;
+  enemyMaxHp?: number;
+  damageDealt?: number;
+  damageTaken?: number;
+  healingDone?: number;
+  skillsCast?: number;
+  criticalHits?: number;
+  highestHit?: number;
+  consumableUsedCount?: number;
+  rpgRewards?: RpgBattleRewardSummary;
 }

@@ -4,6 +4,9 @@ import { CombatScene, type TouchInputVector } from '../game/CombatScene';
 import { CalculatorChassis } from './CalculatorDevice';
 import { CoopHeartIcon, PixelCrownIcon, PixelHeartIcon } from './PixelIcons';
 import { soundEngine } from '../audio/soundEngine';
+import { getSkillById } from '../rpg/skills';
+import { getRarityMeta } from '../rpg/rarities';
+import { CONSUMABLES_BY_ID } from '../rpg/items';
 import type {
   AppPhase,
   BattleConfig,
@@ -24,10 +27,19 @@ interface BattleStageProps {
   onRegisterScene?: (scene: CombatScene | null) => void;
   onCoopHeartMove?: (x: number, y: number, hp: number, alive: boolean) => void;
   onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number, attacksDodged: number) => void;
+  onCoopBossDamage?: (damage: number) => void;
   onFractureReady: () => void;
   onBattleComplete: (result: BattleResult) => void;
   onRetry: () => void;
   onReturnToCalculator: () => void;
+}
+
+function formatBindLabel(code: string): string {
+  return (code || '')
+    .replace('Digit', '')
+    .replace('Key', '')
+    .replace('Arrow', '↑')
+    .replace('Space', 'ESP');
 }
 
 type FractureStep =
@@ -84,6 +96,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
   onRegisterScene,
   onCoopHeartMove,
   onCoopStateChange,
+  onCoopBossDamage,
   onFractureReady,
   onBattleComplete,
   onRetry,
@@ -97,14 +110,43 @@ export const BattleStage: React.FC<BattleStageProps> = ({
 
   const [fractureStep, setFractureStep] = useState<FractureStep>('result_hold');
   const [padThumb, setPadThumb] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const initialEnemyHp = config.rpg?.enemy.maxHp ?? 60;
+  const initialMaxHp = config.rpg?.playerStats.maxHp ?? config.maxHp;
   const [telemetry, setTelemetry] = useState<BattleTelemetry>({
-    hp: config.maxHp,
-    maxHp: config.maxHp,
+    hp: initialMaxHp,
+    maxHp: initialMaxHp,
+    shieldHp: 0,
+    enemyHp: initialEnemyHp,
+    enemyMaxHp: initialEnemyHp,
+    enemyName: config.rpg?.enemy.name ?? 'LA MANO DEL RESULTADO',
+    enemyTitle: config.rpg?.enemy.title ?? config.difficulty.rankTitle,
+    enemyLevel: config.difficulty.level,
+    enemyIsBoss: config.rpg?.enemy.isBoss ?? false,
+    enemyPhase: 1,
+    enemyPhaseCount: config.rpg?.enemy.phaseCount ?? 1,
     elapsedMs: 0,
     durationMs: config.difficulty.durationMs,
     attacksDodged: 0,
+    damageDealt: 0,
+    damageTaken: 0,
+    healingDone: 0,
+    skillsCast: 0,
+    criticalHits: 0,
+    highestHit: 0,
+    consumableRemaining: config.rpg?.consumableCount ?? 0,
+    skillSlots: (config.rpg?.equippedSkills ?? ['binary_slash', null, null, null]).map(
+      (skillId, slotIndex) => ({
+        slotIndex,
+        skillId,
+        level: skillId ? config.rpg?.skillLevels[skillId] ?? 1 : 1,
+        cooldownRemainingMs: 0,
+        cooldownTotalMs: 1000,
+        charging: false,
+      })
+    ),
+    activeEffects: [],
     currentAttackLabel: 'EN POSICIÓN',
-    bossStateText: 'LA MANO DEL RESULTADO te observa.',
+    bossStateText: config.rpg?.enemy.taunts[0] ?? 'LA MANO DEL RESULTADO te observa.',
   });
 
   // Sequential 6-phase cinematic choreography for calculator fracture
@@ -197,6 +239,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
       onTelemetry: (t) => setTelemetry(t),
       onCoopHeartMove,
       onCoopStateChange,
+      onCoopBossDamage,
       onBattleComplete: (res) => {
         soundEngine.setMusic('ambient');
         onBattleComplete(res);
@@ -310,12 +353,21 @@ export const BattleStage: React.FC<BattleStageProps> = ({
   const isLocalSpectator =
     isCoop && phase === 'combat' && (telemetry.hp <= 0 || localParticipant?.alive === false);
 
-  const hpPct = Math.max(0, Math.min(100, (telemetry.hp / telemetry.maxHp) * 100));
-  const timeLeftSec = Math.max(
+  const hpPct = Math.max(0, Math.min(100, (telemetry.hp / Math.max(1, telemetry.maxHp)) * 100));
+  const enemyHpPct = Math.max(
     0,
-    Math.ceil((telemetry.durationMs - telemetry.elapsedMs) / 1000)
+    Math.min(100, (telemetry.enemyHp / Math.max(1, telemetry.enemyMaxHp)) * 100)
   );
-  const progressPct = Math.min(100, (telemetry.elapsedMs / telemetry.durationMs) * 100);
+  const elapsedSec = Math.floor(telemetry.elapsedMs / 1000);
+  const skillBindCodes = [
+    settings.gameplay.keyBindings.skill1,
+    settings.gameplay.keyBindings.skill2,
+    settings.gameplay.keyBindings.skill3,
+    settings.gameplay.keyBindings.skill4,
+  ];
+  const equippedConsumable = config.rpg?.consumableId
+    ? CONSUMABLES_BY_ID[config.rpg.consumableId] ?? null
+    : null;
 
   return (
     <div className="relative w-full min-h-[calc(100dvh-72px)] flex flex-col items-center justify-center px-5 sm:px-3 py-4 overflow-hidden">
@@ -493,29 +545,88 @@ export const BattleStage: React.FC<BattleStageProps> = ({
           </div>
         )}
 
-        {/* CENTER BATTLE ARENA + HUD (MONOCHROME + CRIMSON HEART ONLY) */}
+        {/* CENTER BATTLE ARENA + RPG HUD */}
         {(phase === 'combat' || phase === 'outcome') && (
-          <div className="relative z-10 w-full max-w-[500px] flex flex-col items-center">
-            {/* Compact Monochrome Combat Header */}
-            <div className="w-full flex items-center justify-between gap-2 px-3 py-2 mb-2 bg-[#0d0d10] border border-[#2c2c34]">
-              <div className="min-w-0">
-                <div className="font-display text-[10px] text-[#f4f4f2] tracking-wider truncate">
-                  {config.difficulty.rankTitle}
+          <div className="relative z-10 w-full max-w-[520px] flex flex-col items-center">
+            {/* Enemy Name, Level, Phase & Boss HP Bar */}
+            <div className="w-full px-3 py-2 mb-2 bg-[#0d0d10] border border-[#2c2c34]">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="min-w-0 flex items-center gap-2">
+                  {telemetry.enemyIsBoss && (
+                    <span className="px-1.5 py-0.5 bg-[#c82832] text-[#f4f4f2] font-pixel text-[8px] shrink-0">
+                      JEFE
+                    </span>
+                  )}
+                  <span className="font-pixel text-[10px] sm:text-[11px] text-[#f4f4f2] truncate">
+                    {telemetry.enemyName}
+                  </span>
+                  <span className="font-display text-[10px] text-[#9a9aa2] shrink-0">
+                    NV.{telemetry.enemyLevel}
+                  </span>
+                  {telemetry.enemyPhaseCount > 1 && (
+                    <span className="px-1.5 py-0.5 border border-[#4a4a55] bg-[#141418] font-display text-[9px] text-[#f59e0b] shrink-0">
+                      F{telemetry.enemyPhase}/{telemetry.enemyPhaseCount}
+                    </span>
+                  )}
                 </div>
-                <div className="font-mono-rpg text-[11px] text-[#9a9aa2] truncate">
-                  {config.expression} ={' '}
-                  <span className="text-[#ffffff] font-semibold">{config.formattedResult}</span>
+
+                <div className="text-right shrink-0 flex items-center gap-2">
+                  <span className="font-mono-rpg text-[10px] text-[#9a9aa2] tabular-nums">
+                    {config.expression} = <strong className="text-[#f4f4f2]">{config.formattedResult}</strong>
+                  </span>
+                  <span className="font-pixel text-[10px] text-[#787882] tabular-nums">
+                    {elapsedSec}s
+                  </span>
                 </div>
               </div>
 
-              <div className="text-right shrink-0">
-                <div className="font-pixel text-[11px] text-[#ffffff] tabular-nums">
-                  {timeLeftSec}s
+              {/* Enemy HP Bar */}
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-2.5 bg-[#121216] border border-[#3a3a44] relative overflow-hidden">
+                  <div
+                    className="h-full transition-all duration-150"
+                    style={{
+                      width: `${enemyHpPct}%`,
+                      backgroundColor: telemetry.enemyIsBoss ? '#f59e0b' : '#f4f4f2',
+                    }}
+                  />
                 </div>
-                <div className="font-display text-[9px] text-[#787882]">
-                  {config.difficulty.operatorStyleLabel.split('·')[0].trim()}
-                </div>
+                <span className="font-mono-rpg text-[10px] font-semibold text-[#f4f4f2] tabular-nums shrink-0">
+                  {telemetry.enemyHp}/{telemetry.enemyMaxHp} HP
+                </span>
               </div>
+
+              {/* Active Effects Strip */}
+              {telemetry.activeEffects.length > 0 && (
+                <div className="flex flex-wrap gap-1 mt-1.5">
+                  {telemetry.activeEffects.map((ef, idx) => (
+                    <span
+                      key={`${ef.type}-${ef.target}-${idx}`}
+                      className={`px-1.5 py-0.5 text-[9px] font-display border ${
+                        ef.target === 'player'
+                          ? 'border-[#38bdf8] bg-[#0b1722] text-[#38bdf8]'
+                          : ef.type === 'poison'
+                          ? 'border-[#4ade80] bg-[#0c1912] text-[#4ade80]'
+                          : ef.type === 'burn'
+                          ? 'border-[#fb923c] bg-[#21120a] text-[#fb923c]'
+                          : 'border-[#9a9aa2] bg-[#141418] text-[#9a9aa2]'
+                      }`}
+                    >
+                      {ef.type === 'shield'
+                        ? `ESCUDO ${ef.potency}`
+                        : ef.type === 'fury'
+                        ? `FURIA +${ef.potency}%`
+                        : ef.type === 'regen'
+                        ? `REGEN +${ef.potency}`
+                        : ef.type === 'poison'
+                        ? `VENENO (${Math.ceil(ef.remainingMs / 1000)}s)`
+                        : ef.type === 'burn'
+                        ? `QUEMADURA (${Math.ceil(ef.remainingMs / 1000)}s)`
+                        : `LENTO`}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Co-op Party HUD Strip (Leader always first with Crimson Heart + Crown) */}
@@ -581,16 +692,8 @@ export const BattleStage: React.FC<BattleStageProps> = ({
               </div>
             )}
 
-            {/* Monochrome Survival Progress Bar */}
-            <div className="w-full h-1 bg-[#141418] border border-[#282830] mb-2">
-              <div
-                className="h-full bg-[#f4f4f2] transition-all duration-100"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-
             {/* Phaser 2D Arena Mount */}
-            <div className="relative w-full aspect-[500/430] max-h-[62dvh] bg-[#050506] overflow-hidden">
+            <div className="relative w-full aspect-[500/430] max-h-[54dvh] sm:max-h-[60dvh] bg-[#050506] overflow-hidden">
               <div ref={phaserHostRef} className="w-full h-full" />
 
               {isLocalSpectator && (
@@ -608,26 +711,20 @@ export const BattleStage: React.FC<BattleStageProps> = ({
               {phase === 'outcome' && outcome && (
                 <div
                   data-testid="battle-outcome-overlay"
-                  className="absolute inset-0 z-30 bg-[#050506]/94 flex flex-col items-center justify-center p-4 sm:p-5 text-center animate-panel-enter overflow-y-auto"
+                  className="absolute inset-0 z-30 bg-[#050506]/95 flex flex-col items-center justify-start sm:justify-center p-4 sm:p-5 text-center animate-panel-enter overflow-y-auto"
                 >
-                  <div className="flex items-center gap-2.5 mb-2">
+                  <div className="flex items-center gap-2.5 mb-1.5">
                     <PixelHeartIcon
-                      size={20}
+                      size={18}
                       className={outcome.won ? 'animate-heart-beat' : 'opacity-45'}
                     />
-                    <span className="font-display text-[11px] tracking-[0.22em] text-[#9a9aa2]">
-                      {isCoop
-                        ? outcome.won
-                          ? 'ECUACIÓN SUPERADA EN EQUIPO'
-                          : 'EQUIPO FRACTURADO'
-                        : outcome.won
-                        ? 'RESULTADO DOMINADO'
-                        : 'FRACTURA CRÍTICA'}
+                    <span className="font-display text-[10px] tracking-[0.2em] text-[#9a9aa2]">
+                      {outcome.enemyName ?? 'ECUACIÓN'} · {outcome.won ? 'DERROTADO' : 'FRACTURA CRÍTICA'}
                     </span>
                   </div>
 
                   <h2
-                    className={`font-pixel text-lg sm:text-2xl mb-2.5 ${
+                    className={`font-pixel text-lg sm:text-2xl mb-2 ${
                       outcome.won ? 'text-[#f4f4f2]' : 'text-[#c82832]'
                     }`}
                   >
@@ -637,33 +734,92 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                   {outcome.won && outcome.newlyUnlockedLevel && (
                     <div
                       data-testid="level-unlocked-banner"
-                      className="mb-3 px-3 py-1.5 border border-[#c82832] bg-[#160a0c] text-[#f4f4f2] font-pixel text-[10px] sm:text-xs animate-level-unlock shadow-[0_0_18px_rgba(200,40,50,0.28)]"
+                      className="mb-2 px-3 py-1 border border-[#c82832] bg-[#160a0c] text-[#f4f4f2] font-pixel text-[10px] animate-level-unlock"
                     >
-                      ★ LEVEL {outcome.newlyUnlockedLevel} UNLOCKED ★
+                      ★ NIVEL {outcome.newlyUnlockedLevel} DESBLOQUEADO ★
                     </div>
                   )}
 
-                  <div className="w-full max-w-[360px] border border-[#32323a] bg-[#0d0d10] p-3 text-left space-y-1.5 text-xs font-mono-rpg mb-4">
+                  {outcome.rpgRewards?.leveledUpTo && (
+                    <div className="mb-2 px-3 py-1 border border-[#fde047] bg-[#221d08] text-[#fde047] font-pixel text-[10px]">
+                      ▲ ¡PERSONAJE SUBIÓ A NV.{outcome.rpgRewards.leveledUpTo}! (+{outcome.rpgRewards.attributePointsGained} PTS ATRIBUTO)
+                    </div>
+                  )}
+
+                  <div className="w-full max-w-[380px] border border-[#32323a] bg-[#0d0d10] p-3 text-left space-y-1 text-[11px] font-mono-rpg mb-3">
                     <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Resultado:</span>
-                      <span className="text-[#f4f4f2] font-semibold">{outcome.formattedResult}</span>
+                      <span className="text-[#8e8e96]">Operación / Dificultad:</span>
+                      <span className="text-[#f4f4f2]">{outcome.formattedResult} · {outcome.rankTitle}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Dificultad:</span>
-                      <span className="text-[#f4f4f2]">{outcome.rankTitle}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Supervivencia individual:</span>
+                      <span className="text-[#8e8e96]">Duración / Vida restante:</span>
                       <span className="text-[#f4f4f2] tabular-nums">
-                        {(outcome.survivalMs / 1000).toFixed(1)}s
+                        {(outcome.survivalMs / 1000).toFixed(1)}s · {outcome.hpRemaining}/{outcome.maxHp} HP
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Tu vida restante:</span>
+                      <span className="text-[#8e8e96]">Daño infligido / Críticos:</span>
                       <span className="text-[#f4f4f2] tabular-nums">
-                        {outcome.hpRemaining} / {outcome.maxHp} HP
+                        {outcome.damageDealt ?? 0} DMG ({outcome.criticalHits ?? 0} CRIT)
                       </span>
                     </div>
+
+                    {outcome.rpgRewards && (
+                      <div className="pt-1.5 border-t border-[#222228] space-y-1">
+                        <div className="flex justify-between font-semibold text-[#fde047]">
+                          <span>Puntos de Tienda:</span>
+                          <span data-testid="outcome-reward-points">
+                            +{outcome.rpgRewards.shopPointsEarned} PTS
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-[#38bdf8]">
+                          <span>Experiencia RPG:</span>
+                          <span>+{outcome.rpgRewards.charXpEarned} XP</span>
+                        </div>
+                        {outcome.rpgRewards.isFirstVictoryEver && (
+                          <div className="text-[10px] text-[#4ade80]">★ Bonus Primera Victoria aplicado</div>
+                        )}
+                        {outcome.rpgRewards.noDamageBonus && (
+                          <div className="text-[10px] text-[#4ade80]">★ Victoria Intocable (+Bonus sin daño)</div>
+                        )}
+                        {outcome.rpgRewards.materialsGained.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {outcome.rpgRewards.materialsGained.map((m) => (
+                              <span
+                                key={m.id}
+                                className="px-1.5 py-0.5 border text-[10px]"
+                                style={{
+                                  borderColor: getRarityMeta(m.rarity).borderColor,
+                                  color: getRarityMeta(m.rarity).color,
+                                }}
+                              >
+                                +{m.qty} {m.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {outcome.rpgRewards.consumablesGained.map((c) => (
+                          <div key={c.id} className="text-[10px] text-[#4ade80]">
+                            + {c.qty}× {c.name}
+                          </div>
+                        ))}
+                        {outcome.rpgRewards.specialItemsGained.map((s) => (
+                          <div key={s.id} className="text-[10px] text-[#f59e0b]">
+                            ★ Objeto Especial: {s.name}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {!outcome.rpgRewards && (
+                      <div className="pt-1.5 border-t border-[#222228] flex justify-between font-semibold">
+                        <span className="text-[#9a9aa2]">Recompensa:</span>
+                        <span data-testid="outcome-reward-points" className="text-[#ffffff] tabular-nums">
+                          +{outcome.rewardPoints} PTS
+                        </span>
+                      </div>
+                    )}
+
                     {isCoop && outcome.coopParticipants && (
                       <div className="pt-1.5 border-t border-[#222228] space-y-1">
                         <div className="flex justify-between text-[11px]">
@@ -675,16 +831,12 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                         {outcome.coopParticipants.map((p) => {
                           const isMe = p.user_id === localUserId;
                           const pts = p.reward_points ?? 0;
-                          const detail = p.alive
-                            ? `VIVO (${p.hp} HP)`
-                            : `CAÍDO · ${p.survival_pct ?? 0}%${
-                                p.phase_reached ? ` F${p.phase_reached}` : ''
-                              }`;
+                          const detail = p.alive ? `VIVO (${p.hp} HP)` : `CAÍDO`;
                           return (
                             <div
                               key={p.user_id}
                               data-testid="outcome-participant-row"
-                              className={`flex items-center justify-between gap-2 text-[11px] px-1.5 py-0.5 ${
+                              className={`flex items-center justify-between gap-2 text-[10px] px-1.5 py-0.5 ${
                                 isMe ? 'bg-[#17171c] border border-[#3a3a44]' : ''
                               }`}
                             >
@@ -702,22 +854,8 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                             </div>
                           );
                         })}
-                        {(outcome.bonusPoints ?? 0) > 0 && (
-                          <div className="flex justify-between text-[11px] text-[#f4f4f2] pt-0.5">
-                            <span>Bonus supervivencia total:</span>
-                            <span>+{outcome.bonusPoints} PTS</span>
-                          </div>
-                        )}
                       </div>
                     )}
-                    <div className="pt-1.5 border-t border-[#222228] flex justify-between font-semibold">
-                      <span className="text-[#9a9aa2]">
-                        {isCoop ? 'Tu recompensa individual:' : 'Recompensa:'}
-                      </span>
-                      <span data-testid="outcome-reward-points" className="text-[#ffffff] tabular-nums">
-                        +{outcome.rewardPoints} PTS
-                      </span>
-                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-3 w-full max-w-[340px]">
@@ -744,19 +882,19 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                         outcome.won || isCoop ? 'rpg-btn--primary' : ''
                       }`}
                     >
-                      {isCoop ? 'VOLVER A LA SALA' : 'VOLVER A CALCULADORA'}
+                      {isCoop ? 'VOLVER A LA SALA' : 'VOLVER AL MENÚ'}
                     </button>
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Discrete Player HP + Boss Telemetry Bar */}
-            <div className="w-full mt-2 px-3 py-2 bg-[#0d0d10] border border-[#2c2c34] flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <PixelHeartIcon size={16} />
+            {/* Player HP + Shield + Boss Telemetry Bar */}
+            <div className="w-full mt-2 px-3 py-2 bg-[#0d0d10] border border-[#2c2c34] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <PixelHeartIcon size={15} />
                 <span className="font-pixel text-[10px] text-[#f4f4f2]">HP</span>
-                <div className="w-28 sm:w-36 h-3 bg-[#1a0b0d] border border-[#4a181e]">
+                <div className="w-24 sm:w-32 h-3 bg-[#1a0b0d] border border-[#4a181e]">
                   <div
                     className="h-full bg-[#c82832] transition-all duration-150"
                     style={{ width: `${hpPct}%` }}
@@ -765,53 +903,141 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                 <span className="font-mono-rpg text-xs font-semibold text-[#f4f4f2] tabular-nums">
                   {telemetry.hp}/{telemetry.maxHp}
                 </span>
+                {(telemetry.shieldHp ?? 0) > 0 && (
+                  <span className="font-display text-[10px] text-[#38bdf8] border border-[#38bdf8]/60 px-1">
+                    +{telemetry.shieldHp}
+                  </span>
+                )}
               </div>
 
-              <div className="text-[11px] font-mono-rpg text-[#9a9aa2] truncate max-w-[240px]">
-                <span className="text-[#f4f4f2] mr-1.5">[{telemetry.currentAttackLabel}]</span>
+              <div className="text-[10px] font-mono-rpg text-[#9a9aa2] truncate max-w-[230px]">
+                <span className="text-[#f4f4f2] mr-1">[{telemetry.currentAttackLabel}]</span>
                 {telemetry.bossStateText}
               </div>
             </div>
 
+            {/* 4 Active Skills + Quick Consumable Bar (Desktop clickable & Mobile touch friendly) */}
+            {phase === 'combat' && (
+              <div className="w-full mt-2 grid grid-cols-5 gap-1.5">
+                {telemetry.skillSlots.map((slot, idx) => {
+                  const skill = getSkillById(slot.skillId);
+                  const rarity = skill ? getRarityMeta(skill.rarity) : null;
+                  const onCd = slot.cooldownRemainingMs > 0;
+                  const cdPct =
+                    onCd && slot.cooldownTotalMs > 0
+                      ? Math.min(100, (slot.cooldownRemainingMs / slot.cooldownTotalMs) * 100)
+                      : 0;
+                  const keyLabel = formatBindLabel(skillBindCodes[idx] ?? String(idx + 1));
+
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={!skill || onCd || isLocalSpectator}
+                      onClick={() => sceneRef.current?.triggerSkillSlot(idx as 0 | 1 | 2 | 3)}
+                      className="relative h-14 sm:h-15 border bg-[#0e0e12] flex flex-col items-center justify-center p-1 overflow-hidden cursor-pointer disabled:cursor-not-allowed transition-transform active:scale-95"
+                      style={{
+                        borderColor: skill && !onCd ? rarity?.borderColor : '#27272f',
+                      }}
+                      title={skill ? `${skill.name} (Nv.${slot.level})` : 'Ranura vacía'}
+                    >
+                      {onCd && (
+                        <div
+                          className="absolute bottom-0 left-0 right-0 bg-black/75 pointer-events-none transition-all duration-75"
+                          style={{ height: `${cdPct}%` }}
+                        />
+                      )}
+                      <span className="absolute top-0.5 left-1 font-mono-rpg text-[8px] text-[#7c7c86]">
+                        {keyLabel}
+                      </span>
+                      {skill ? (
+                        <>
+                          <span
+                            className="text-base leading-none relative z-10"
+                            style={{ color: onCd ? '#64646d' : skill.accentColor }}
+                          >
+                            {skill.glyph}
+                          </span>
+                          <span className="mt-0.5 font-display text-[8px] text-[#f4f4f2] truncate w-full text-center relative z-10">
+                            {onCd
+                              ? `${(slot.cooldownRemainingMs / 1000).toFixed(1)}s`
+                              : skill.name.split(' ')[0]}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="font-display text-[8px] text-[#45454e]">VACÍO</span>
+                      )}
+                    </button>
+                  );
+                })}
+
+                {/* Quick Consumable Slot */}
+                <button
+                  type="button"
+                  disabled={!equippedConsumable || telemetry.consumableRemaining <= 0 || isLocalSpectator}
+                  onClick={() => sceneRef.current?.triggerConsumable()}
+                  className="relative h-14 sm:h-15 border border-[#2f4534] bg-[#0b130e] flex flex-col items-center justify-center p-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed active:scale-95"
+                  title={
+                    equippedConsumable
+                      ? `${equippedConsumable.name} (${telemetry.consumableRemaining})`
+                      : 'Sin consumible'
+                  }
+                >
+                  <span className="absolute top-0.5 left-1 font-mono-rpg text-[8px] text-[#7c7c86]">
+                    {formatBindLabel(settings.gameplay.keyBindings.consumable || 'KeyQ')}
+                  </span>
+                  <span className="text-sm text-[#4ade80] leading-none">⚗</span>
+                  <span className="mt-0.5 font-display text-[8px] text-[#f4f4f2] truncate w-full text-center">
+                    {equippedConsumable ? `×${telemetry.consumableRemaining}` : 'ITEM'}
+                  </span>
+                </button>
+              </div>
+            )}
+
             {/* Desktop Controls Hint */}
             {settings.gameplay.showControls && (
-              <p className="hidden md:block mt-2 text-[10px] font-display tracking-wider text-[#62626c]">
-                MOVIMIENTO: WASD / FLECHAS · ESQUIVA LOS ATAQUES HASTA QUE TERMINE EL TEMPORIZADOR
+              <p className="hidden md:block mt-1.5 text-[10px] font-display tracking-wider text-[#62626c]">
+                MOVER: {formatBindLabel(settings.gameplay.keyBindings.up)}/{formatBindLabel(settings.gameplay.keyBindings.left)}/{formatBindLabel(settings.gameplay.keyBindings.down)}/{formatBindLabel(settings.gameplay.keyBindings.right)} o FLECHAS · HABILIDADES: {skillBindCodes.map(formatBindLabel).join(' / ')} · CONSUMIBLE: {formatBindLabel(settings.gameplay.keyBindings.consumable)}
               </p>
             )}
 
-            {/* Mobile/Touch Virtual Pad */}
+            {/* Mobile/Touch Virtual Pad (never covers combat box) */}
             {phase === 'combat' && (
-              <div className="mt-3 md:hidden flex flex-col items-center">
-                <div
-                  ref={padRef}
-                  onPointerDown={(e) => {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    updateTouchFromPointer(e.clientX, e.clientY);
-                  }}
-                  onPointerMove={(e) => {
-                    if (e.buttons > 0 || e.pointerType === 'touch') {
-                      updateTouchFromPointer(e.clientX, e.clientY);
-                    }
-                  }}
-                  onPointerUp={resetTouch}
-                  onPointerCancel={resetTouch}
-                  className="relative w-28 h-28 rounded-full border border-[#44444e] bg-[#0d0d10]/95 touch-none flex items-center justify-center"
-                  aria-label="Control táctil de movimiento"
-                >
-                  <div className="absolute inset-3 rounded-full border border-dashed border-[#2b2b33]" />
+              <div className="mt-2.5 md:hidden flex items-center justify-center gap-5 w-full">
+                <div className="flex flex-col items-center">
                   <div
-                    className="w-10 h-10 rounded-full border border-[#f4f4f2] bg-[#1a1a1f] flex items-center justify-center shadow-md"
-                    style={{
-                      transform: `translate(${padThumb.x}px, ${padThumb.y}px)`,
+                    ref={padRef}
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      updateTouchFromPointer(e.clientX, e.clientY);
                     }}
+                    onPointerMove={(e) => {
+                      if (e.buttons > 0 || e.pointerType === 'touch') {
+                        updateTouchFromPointer(e.clientX, e.clientY);
+                      }
+                    }}
+                    onPointerUp={resetTouch}
+                    onPointerCancel={resetTouch}
+                    className="relative w-24 h-24 rounded-full border border-[#44444e] bg-[#0d0d10]/95 touch-none flex items-center justify-center"
+                    aria-label="Control táctil de movimiento"
                   >
-                    <PixelHeartIcon size={14} />
+                    <div className="absolute inset-2.5 rounded-full border border-dashed border-[#2b2b33]" />
+                    <div
+                      className="w-9 h-9 rounded-full border border-[#f4f4f2] bg-[#1a1a1f] flex items-center justify-center shadow-md"
+                      style={{
+                        transform: `translate(${padThumb.x}px, ${padThumb.y}px)`,
+                      }}
+                    >
+                      <PixelHeartIcon size={13} />
+                    </div>
                   </div>
+                  <span className="mt-1 text-[9px] font-display text-[#6e6e78]">
+                    ESQUIVAR
+                  </span>
                 </div>
-                <span className="mt-1 text-[10px] font-display text-[#6e6e78]">
-                  DESLIZA PARA ESQUIVAR
-                </span>
+                <div className="text-[10px] font-mono-rpg text-[#8e8e96] max-w-[160px] text-left leading-snug">
+                  Toca los <strong className="text-[#f4f4f2]">4 botones</strong> arriba para lanzar habilidades mientras esquivas.
+                </div>
               </div>
             )}
           </div>

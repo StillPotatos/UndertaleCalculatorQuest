@@ -76,9 +76,19 @@ export async function updateProfileSettings(
   saveLocalSettings(settings);
   if (!supabase) return false;
 
+  let mergedPayload: Record<string, unknown> = { ...settings };
+  try {
+    const rawRpg = localStorage.getItem(`ucq_rpg_save_v1_${userId}`);
+    if (rawRpg) {
+      mergedPayload = { ...settings, rpg: JSON.parse(rawRpg) };
+    }
+  } catch {
+    // Ignore localStorage parse error
+  }
+
   const { error } = await supabase
     .from('profiles')
-    .update({ settings })
+    .update({ settings: mergedPayload })
     .eq('id', userId);
 
   if (error) {
